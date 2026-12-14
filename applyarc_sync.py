@@ -52,6 +52,11 @@ SELECTORS = {
                          "button:has-text('Import'), button:has-text('Upload'), button:has-text('Confirm')"),
     "success": os.getenv('APPLYARC_SEL_SUCCESS', 'text=/imported|success|added/i'),
 }
+# Import is a wizard (attach -> Import -> review/map -> confirm). These button labels move it forward.
+WIZARD_BUTTONS = os.getenv('APPLYARC_WIZARD_BUTTONS',
+                           r'^\s*(import|next|continue|review|confirm|finish|done|save|upload|start import|import \d+.*)\b')
+WIZARD_SKIP = r'^\s*(cancel|back|close|previous|remove|delete|download|export|template|×|x)\b'
+WIZARD_MAX_STEPS = int(os.getenv('APPLYARC_WIZARD_MAX_STEPS', '8'))
 # Optional clicks before the file input appears, separated by ';'
 # e.g. APPLYARC_STEPS=text=Applications;button:has-text('More');text=Import CSV
 APPLYARC_STEPS = [x.strip() for x in os.getenv('APPLYARC_STEPS', '').split(';') if x.strip()]
@@ -355,6 +360,49 @@ def dump_clickables(page, path):
     return path
 
 
+def _wizard_button(page, opener, clicked):
+    """Next visible button that moves the import forward (last match = primary/footer button)."""
+    found = None
+    loc = page.locator("button, [role=button], input[type=submit]")
+    for i in range(loc.count()):
+        el = loc.nth(i)
+        try:
+            if not (el.is_visible() and el.is_enabled()):
+                continue
+            text = (el.inner_text() or el.get_attribute('value') or '').strip()
+        except Exception:
+            continue
+        if not text or re.search(WIZARD_SKIP, text, re.I) or not re.search(WIZARD_BUTTONS, text, re.I):
+            continue
+        if opener is not True and el.evaluate("(e, o) => e === o", opener):
+            continue
+        if clicked.count(text) >= 2:       # same button twice already, no progress
+            continue
+        found = (el, text)
+    return found
+
+
+def _run_wizard(page, opener, stamp):
+    """Click through attach -> Import -> review -> confirm until ApplyArc reports success."""
+    clicked = []
+    for step in range(1, WIZARD_MAX_STEPS + 1):
+        success = page.locator(SELECTORS['success'])
+        if success.count() and success.first.is_visible():
+            logger.info(f"ApplyArc: import confirmed after steps {clicked}")
+            return
+        nxt = _wizard_button(page, opener, clicked)
+        if not nxt:
+            break
+        el, text = nxt
+        logger.info(f"ApplyArc: wizard step {step}: clicking '{text}'")
+        el.click()
+        clicked.append(text)
+        page.wait_for_timeout(2500)
+        page.screenshot(path=str(APPLYARC_DIR / f"step_{stamp}_{step}.png"), full_page=True)
+    page.locator(SELECTORS['success']).first.wait_for(timeout=20000)
+    logger.info(f"ApplyArc: import confirmed after steps {clicked}")
+
+
 def upload(csv_path):
     from playwright.sync_api import sync_playwright
     if not PROFILE_DIR.exists():
@@ -372,16 +420,7 @@ def upload(csv_path):
                 raise RuntimeError("Import CSV control not found")
             page.locator(SELECTORS['file_input']).last.set_input_files(str(csv_path))
             page.wait_for_timeout(2500)
-            confirm = page.locator(SELECTORS['confirm'])
-            for i in range(confirm.count()):          # visible confirm button, not the one that opened the dialog
-                el = confirm.nth(i)
-                if not (el.is_visible() and el.is_enabled()):
-                    continue
-                if opener is not True and el.evaluate("(e, o) => e === o", opener):
-                    continue
-                el.click()
-                break
-            page.locator(SELECTORS['success']).first.wait_for(timeout=30000)
+            _run_wizard(page, opener, stamp)
             page.screenshot(path=str(shot), full_page=True)
         except Exception as e:
             page.screenshot(path=str(shot), full_page=True)
