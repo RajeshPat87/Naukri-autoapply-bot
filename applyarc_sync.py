@@ -50,12 +50,17 @@ SELECTORS = {
     "file_input": os.getenv('APPLYARC_SEL_FILE_INPUT', 'input[type=file]'),
     "confirm": os.getenv('APPLYARC_SEL_CONFIRM',
                          "button:has-text('Import'), button:has-text('Upload'), button:has-text('Confirm')"),
-    "success": os.getenv('APPLYARC_SEL_SUCCESS', 'text=/imported|success|added/i'),
+    # must NOT match review text like "what will be imported"
+    "success": os.getenv('APPLYARC_SEL_SUCCESS',
+                         r'text=/\d+\s+applications?\s+(were\s+|have been\s+)?(imported|added)|'
+                         r'imported\s+\d+|import(ed)?\s+(complete|successful)|successfully imported/i'),
 }
 # Import is a wizard (attach -> Import -> review/map -> confirm). These button labels move it forward.
 WIZARD_BUTTONS = os.getenv('APPLYARC_WIZARD_BUTTONS',
                            r'^\s*(import|next|continue|review|confirm|finish|done|save|upload|start import|import \d+.*)\b')
 WIZARD_SKIP = r'^\s*(cancel|back|close|previous|remove|delete|download|export|template|×|x)\b'
+# The button that actually commits the import (ApplyArc: "Import 11 applications")
+WIZARD_FINAL = os.getenv('APPLYARC_WIZARD_FINAL', r'^\s*(import\s+\d+|confirm import|start import|finish import)')
 WIZARD_MAX_STEPS = int(os.getenv('APPLYARC_WIZARD_MAX_STEPS', '8'))
 # Optional clicks before the file input appears, separated by ';'
 # e.g. APPLYARC_STEPS=text=Applications;button:has-text('More');text=Import CSV
@@ -435,25 +440,58 @@ def _wizard_button(page, opener, clicked):
     return found
 
 
+def _success_visible(page):
+    loc = page.locator(SELECTORS['success'])
+    try:
+        return loc.count() > 0 and loc.first.is_visible()
+    except Exception:
+        return False
+
+
+def _wait_committed(page, final_el, timeout=45000):
+    """After the final Import click: wait until the review step is gone (or a success message shows)."""
+    deadline = dt.datetime.now() + dt.timedelta(milliseconds=timeout)
+    while dt.datetime.now() < deadline:
+        if _success_visible(page):
+            return True
+        try:
+            gone = not final_el.is_visible()
+        except Exception:
+            gone = True                       # element detached / page navigated
+        if gone:
+            page.wait_for_timeout(2000)
+            return True
+        page.wait_for_timeout(1000)
+    return False
+
+
 def _run_wizard(page, opener, stamp):
-    """Click through attach -> Import -> review -> confirm until ApplyArc reports success."""
+    """
+    Click through ApplyArc's import wizard: Import -> column mapping -> Review ->
+    "Import N applications". Success = the final Import button was clicked and the
+    review step went away (or a success message appeared).
+    """
     clicked = []
     for step in range(1, WIZARD_MAX_STEPS + 1):
-        success = page.locator(SELECTORS['success'])
-        if success.count() and success.first.is_visible():
-            logger.info(f"ApplyArc: import confirmed after steps {clicked}")
-            return
         nxt = _wizard_button(page, opener, clicked)
         if not nxt:
             break
         el, text = nxt
-        logger.info(f"ApplyArc: wizard step {step}: clicking '{text}'")
+        final = re.search(WIZARD_FINAL, text, re.I)
+        logger.info(f"ApplyArc: wizard step {step}: clicking '{text}'" + (" (final)" if final else ""))
         el.click()
         clicked.append(text)
         page.wait_for_timeout(2500)
         page.screenshot(path=str(APPLYARC_DIR / f"step_{stamp}_{step}.png"), full_page=True)
-    page.locator(SELECTORS['success']).first.wait_for(timeout=20000)
-    logger.info(f"ApplyArc: import confirmed after steps {clicked}")
+        if final:
+            if _wait_committed(page, el):
+                logger.info(f"ApplyArc: import committed after steps {clicked}")
+                return
+            raise RuntimeError(f"Clicked '{text}' but ApplyArc did not finish the import")
+    if _success_visible(page):
+        logger.info(f"ApplyArc: import confirmed after steps {clicked}")
+        return
+    raise RuntimeError(f"Final 'Import N applications' button not reached (clicked: {clicked})")
 
 
 def upload(csv_path):
