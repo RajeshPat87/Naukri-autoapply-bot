@@ -124,13 +124,13 @@ Accenture Solutions Pvt Ltd,DevOps Engineer,applied,2026-12-12,Naukri,,https://w
 
 Company, title, location and experience are parsed from the Naukri URL. Only jobs **not uploaded before**, or whose stage moved forward (saved → applied), are sent. State lives in `applyarc/uploaded_state.json`.
 
-ApplyArc has no public API, so the upload drives its web **Import CSV** page with Playwright using a saved login.
+ApplyArc has no public API, so the upload drives its web **Import CSV** page with Playwright. The one-time login runs in a normal (non-automated) browser window, because Google blocks sign-in from automated browsers; the upload reuses that browser profile (`applyarc/browser-profile/`).
 
 ### One-time setup
 ```bash
 pip install -r requirements.txt
 playwright install --with-deps chromium
-python applyarc_sync.py --login      # browser opens, log in to ApplyArc, press Enter
+python applyarc_sync.py --login      # normal browser opens, log in (Google OK), close it, press Enter
 python applyarc_sync.py --dry-run    # check applyarc/applyarc_import_YYYYMMDD.csv
 ```
 In `.env` set `APPLYARC_IMPORT_URL` to the ApplyArc page that has the Import button and `APPLYARC_SYNC=true`.
@@ -167,7 +167,8 @@ crontab -e
 ### Troubleshooting
 | Issue | Fix |
 |---|---|
-| `ApplyArc session expired` | `python applyarc_sync.py --login` |
+| `ApplyArc login expired` | `python applyarc_sync.py --login` |
+| Google: "This browser or app may not be secure" | install Google Chrome in WSL (`sudo apt install ./google-chrome-stable_current_amd64.deb`) or set `APPLYARC_BROWSER`, then `--login` again |
 | `did not confirm the import` | open `applyarc/upload_*.png`, adjust `APPLYARC_SEL_*` |
 | Duplicates in ApplyArc | set `APPLYARC_UPLOAD_STAGE_CHANGES=false` |
 | Sync failed | the bot run is not affected; rerun `python applyarc_sync.py` |
