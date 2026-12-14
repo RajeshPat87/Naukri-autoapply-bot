@@ -10,7 +10,7 @@ and uploads only new jobs (or jobs whose stage moved forward) through the
 ApplyArc web import page with Playwright. ApplyArc has no public API.
 
 Usage:
-    python applyarc_sync.py --login     # one time: log in to ApplyArc, session is saved
+    python applyarc_sync.py --login     # one time: log in to ApplyArc in a normal browser window
     python applyarc_sync.py --dry-run   # build today's CSV only
     python applyarc_sync.py             # build CSV + upload
     python applyarc_sync.py --full      # ignore state, include every job in the window
@@ -49,8 +49,9 @@ SELECTORS = {
                          "button:has-text('Import'), button:has-text('Upload'), button:has-text('Confirm')"),
     "success": os.getenv('APPLYARC_SEL_SUCCESS', 'text=/imported|success|added/i'),
 }
+APPLYARC_BROWSER = os.getenv('APPLYARC_BROWSER', '').strip()  # optional path to google-chrome / chromium
 STATE_FILE = APPLYARC_DIR / 'uploaded_state.json'
-SESSION_FILE = APPLYARC_DIR / 'session.json'
+PROFILE_DIR = APPLYARC_DIR / 'browser-profile'   # login cookies live here (git-ignored)
 
 STATUS_PRIORITY = {"applied": 0, "already": 1, "unconfirmed": 2, "manual": 3,
                    "external": 4, "error": 5, "not_found": 6}
@@ -226,33 +227,60 @@ def write_csv(rows, path=None):
 # ------------------------------------------------------------
 # Upload (Playwright, saved ApplyArc session)
 # ------------------------------------------------------------
-def login():
+def find_browser():
+    """Real Chrome if installed (Google trusts it), else Playwright's Chromium."""
+    import shutil
+    if APPLYARC_BROWSER:
+        return APPLYARC_BROWSER
+    for name in ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'):
+        path = shutil.which(name)
+        if path:
+            return path
     from playwright.sync_api import sync_playwright
-    APPLYARC_DIR.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False)
-        ctx = browser.new_context()
-        ctx.new_page().goto(APPLYARC_IMPORT_URL)
-        input("Log in to ApplyArc in the opened browser, then press Enter here... ")
-        ctx.storage_state(path=str(SESSION_FILE))
-        browser.close()
-    os.chmod(SESSION_FILE, 0o600)
-    logger.info(f"ApplyArc session saved to {SESSION_FILE}")
+        return p.chromium.executable_path
+
+
+def login():
+    """
+    Open a NORMAL browser window (not driven by Playwright) on a dedicated profile.
+    Google blocks sign-in from automated browsers ("This browser or app may not be
+    secure"), so the one-time login must happen in a plain browser. The upload step
+    later reuses the same profile, so it is already logged in to ApplyArc.
+    """
+    import subprocess
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    browser = find_browser()
+    logger.info(f"Opening {browser} with profile {PROFILE_DIR}")
+    proc = subprocess.Popen([browser, f'--user-data-dir={PROFILE_DIR.resolve()}',
+                             '--no-first-run', '--no-default-browser-check', APPLYARC_IMPORT_URL],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    input("Log in to ApplyArc in the opened window (Google sign-in is fine), "
+          "then CLOSE that browser window and press Enter here... ")
+    if proc.poll() is None:
+        proc.terminate()
+        proc.wait(timeout=15)
+    logger.info(f"ApplyArc login saved in {PROFILE_DIR}")
 
 
 def upload(csv_path):
     from playwright.sync_api import sync_playwright
-    if not SESSION_FILE.exists():
-        raise RuntimeError("No ApplyArc session. Run: python applyarc_sync.py --login")
+    if not PROFILE_DIR.exists():
+        raise RuntimeError("No ApplyArc login yet. Run: python applyarc_sync.py --login")
     shot = APPLYARC_DIR / f"upload_{dt.datetime.now():%Y%m%d_%H%M}.png"
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=APPLYARC_HEADLESS)
-        ctx = browser.new_context(storage_state=str(SESSION_FILE))
-        page = ctx.new_page()
+        ctx = p.chromium.launch_persistent_context(
+            str(PROFILE_DIR.resolve()),
+            executable_path=find_browser(),
+            headless=APPLYARC_HEADLESS,
+            ignore_default_args=['--enable-automation'],
+            args=['--disable-blink-features=AutomationControlled', '--no-first-run'],
+        )
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(APPLYARC_IMPORT_URL, wait_until='networkidle')
-        if re.search(r'login|signin|sign-in', page.url, re.I):
-            browser.close()
-            raise RuntimeError("ApplyArc session expired. Run: python applyarc_sync.py --login")
+        if re.search(r'login|signin|sign-in|accounts\.google', page.url, re.I):
+            ctx.close()
+            raise RuntimeError("ApplyArc login expired. Run: python applyarc_sync.py --login")
         if page.locator(SELECTORS['file_input']).count() == 0:
             page.locator(SELECTORS['open_import']).first.click()
         page.locator(SELECTORS['file_input']).first.set_input_files(str(csv_path))
@@ -265,8 +293,7 @@ def upload(csv_path):
         except Exception:
             ok = False
         page.screenshot(path=str(shot), full_page=True)
-        ctx.storage_state(path=str(SESSION_FILE))  # refresh cookies
-        browser.close()
+        ctx.close()
     if not ok:
         raise RuntimeError(f"ApplyArc did not confirm the import - check {shot} and the APPLYARC_SEL_* settings")
     return shot
