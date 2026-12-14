@@ -14,6 +14,7 @@ Usage:
     python applyarc_sync.py --dry-run   # build today's CSV only
     python applyarc_sync.py             # build CSV + upload
     python applyarc_sync.py --full      # ignore state, include every job in the window
+    python applyarc_sync.py --inspect   # list page controls to find the Import button
 
 Naukri-Edge.py calls run() automatically at the end of each run when
 APPLYARC_SYNC=true in .env.
@@ -43,12 +44,19 @@ APPLYARC_LOOKBACK_DAYS = int(os.getenv('APPLYARC_LOOKBACK_DAYS', '15'))
 APPLYARC_UPLOAD_STAGE_CHANGES = os.getenv('APPLYARC_UPLOAD_STAGE_CHANGES', 'true').lower() in ('1', 'true', 'yes')
 APPLYARC_HEADLESS = os.getenv('APPLYARC_HEADLESS', 'true').lower() in ('1', 'true', 'yes')
 SELECTORS = {
-    "open_import": os.getenv('APPLYARC_SEL_OPEN_IMPORT', 'text=/import/i'),
+    "open_import": os.getenv('APPLYARC_SEL_OPEN_IMPORT',
+                             "button:has-text('Import'), a:has-text('Import'), "
+                             "[role=menuitem]:has-text('Import'), [role=button]:has-text('Import')"),
     "file_input": os.getenv('APPLYARC_SEL_FILE_INPUT', 'input[type=file]'),
     "confirm": os.getenv('APPLYARC_SEL_CONFIRM',
                          "button:has-text('Import'), button:has-text('Upload'), button:has-text('Confirm')"),
     "success": os.getenv('APPLYARC_SEL_SUCCESS', 'text=/imported|success|added/i'),
 }
+# Optional clicks before the file input appears, separated by ';'
+# e.g. APPLYARC_STEPS=text=Applications;button:has-text('More');text=Import CSV
+APPLYARC_STEPS = [x.strip() for x in os.getenv('APPLYARC_STEPS', '').split(';') if x.strip()]
+# Pages tried, in order, when no steps are set and the Import button is not on APPLYARC_IMPORT_URL
+FALLBACK_PATHS = ['/app/applications', '/app/settings', '/app/dashboard']
 APPLYARC_BROWSER = os.getenv('APPLYARC_BROWSER', '').strip()  # optional path to google-chrome / chromium
 STATE_FILE = APPLYARC_DIR / 'uploaded_state.json'
 PROFILE_DIR = APPLYARC_DIR / 'browser-profile'   # login cookies live here (git-ignored)
@@ -263,40 +271,144 @@ def login():
     logger.info(f"ApplyArc login saved in {PROFILE_DIR}")
 
 
+def _open_browser(p):
+    return p.chromium.launch_persistent_context(
+        str(PROFILE_DIR.resolve()),
+        executable_path=find_browser(),
+        headless=APPLYARC_HEADLESS,
+        ignore_default_args=['--enable-automation'],
+        args=['--disable-blink-features=AutomationControlled', '--no-first-run'],
+        accept_downloads=True,
+    )
+
+
+def _goto(page, url):
+    page.goto(url, wait_until='domcontentloaded')
+    try:
+        page.wait_for_load_state('networkidle', timeout=15000)
+    except Exception:
+        pass
+    if re.search(r'login|signin|sign-in|accounts\.google', page.url, re.I):
+        raise RuntimeError("ApplyArc login expired. Run: python applyarc_sync.py --login")
+    for txt in ('Decline', 'Accept', 'Got it'):      # cookie banner
+        btn = page.locator(f"button:has-text('{txt}')")
+        if btn.count() and btn.first.is_visible():
+            btn.first.click()
+            break
+
+
+def _has_file_input(page):
+    return page.locator(SELECTORS['file_input']).count() > 0
+
+
+def _click_visible(page, selector, timeout=5000):
+    """Click the first VISIBLE match of selector. Returns its element handle, or None."""
+    loc = page.locator(selector)
+    deadline = dt.datetime.now() + dt.timedelta(milliseconds=timeout)
+    while dt.datetime.now() < deadline:
+        for i in range(loc.count()):
+            el = loc.nth(i)
+            try:
+                if el.is_visible() and el.is_enabled():
+                    handle = el.element_handle()
+                    el.click(timeout=5000)
+                    page.wait_for_timeout(1500)
+                    return handle
+            except Exception:
+                continue
+        page.wait_for_timeout(500)
+    return None
+
+
+def _find_import(page):
+    """Open the Import CSV dialog. Returns the element that opened it (or True if no click was needed)."""
+    if APPLYARC_STEPS:
+        opener = True
+        for step in APPLYARC_STEPS:
+            opener = _click_visible(page, step, timeout=10000)
+            if not opener:
+                raise RuntimeError(f"Step not found on {page.url}: {step}")
+        return opener if _has_file_input(page) else None
+    base = re.match(r'https?://[^/]+', APPLYARC_IMPORT_URL).group(0)
+    urls = [APPLYARC_IMPORT_URL] + [base + p for p in FALLBACK_PATHS if base + p != APPLYARC_IMPORT_URL]
+    for i, url in enumerate(urls):
+        if i:
+            _goto(page, url)
+        opener = _click_visible(page, SELECTORS['open_import'])
+        if _has_file_input(page):
+            logger.info(f"ApplyArc: import found on {page.url}")
+            return opener or True
+    return None
+
+
+def dump_clickables(page, path):
+    """Write every visible button/link/menu text on the page, to find the Import control."""
+    items = page.eval_on_selector_all(
+        "button, a, [role=button], [role=menuitem], [role=tab], label, input[type=file]",
+        "els => els.filter(e => e.offsetParent !== null || e.type === 'file').map(e => "
+        "[e.tagName.toLowerCase(), (e.innerText || e.getAttribute('aria-label') || e.title || '').trim()"
+        ".replace(/\\s+/g,' ').slice(0,80), e.getAttribute('href') || '']).filter(x => x[1] || x[0]==='input')")
+    with open(path, 'a', encoding='utf-8') as f:
+        f.write(f"\n=== {page.url}\n")
+        for tag, text, href in items:
+            f.write(f"{tag:8} | {text} {('-> ' + href) if href else ''}\n")
+    return path
+
+
 def upload(csv_path):
     from playwright.sync_api import sync_playwright
     if not PROFILE_DIR.exists():
         raise RuntimeError("No ApplyArc login yet. Run: python applyarc_sync.py --login")
-    shot = APPLYARC_DIR / f"upload_{dt.datetime.now():%Y%m%d_%H%M}.png"
+    stamp = f"{dt.datetime.now():%Y%m%d_%H%M}"
+    shot = APPLYARC_DIR / f"upload_{stamp}.png"
+    debug = APPLYARC_DIR / f"debug_{stamp}.txt"
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            str(PROFILE_DIR.resolve()),
-            executable_path=find_browser(),
-            headless=APPLYARC_HEADLESS,
-            ignore_default_args=['--enable-automation'],
-            args=['--disable-blink-features=AutomationControlled', '--no-first-run'],
-        )
+        ctx = _open_browser(p)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto(APPLYARC_IMPORT_URL, wait_until='networkidle')
-        if re.search(r'login|signin|sign-in|accounts\.google', page.url, re.I):
-            ctx.close()
-            raise RuntimeError("ApplyArc login expired. Run: python applyarc_sync.py --login")
-        if page.locator(SELECTORS['file_input']).count() == 0:
-            page.locator(SELECTORS['open_import']).first.click()
-        page.locator(SELECTORS['file_input']).first.set_input_files(str(csv_path))
-        confirm = page.locator(SELECTORS['confirm'])
-        if confirm.count():
-            confirm.first.click()
         try:
+            _goto(page, APPLYARC_IMPORT_URL)
+            opener = _find_import(page)
+            if not opener:
+                raise RuntimeError("Import CSV control not found")
+            page.locator(SELECTORS['file_input']).last.set_input_files(str(csv_path))
+            page.wait_for_timeout(2500)
+            confirm = page.locator(SELECTORS['confirm'])
+            for i in range(confirm.count()):          # visible confirm button, not the one that opened the dialog
+                el = confirm.nth(i)
+                if not (el.is_visible() and el.is_enabled()):
+                    continue
+                if opener is not True and el.evaluate("(e, o) => e === o", opener):
+                    continue
+                el.click()
+                break
             page.locator(SELECTORS['success']).first.wait_for(timeout=30000)
-            ok = True
-        except Exception:
-            ok = False
-        page.screenshot(path=str(shot), full_page=True)
+            page.screenshot(path=str(shot), full_page=True)
+        except Exception as e:
+            page.screenshot(path=str(shot), full_page=True)
+            dump_clickables(page, debug)
+            ctx.close()
+            raise RuntimeError(f"ApplyArc upload failed ({str(e).splitlines()[0]}). "
+                               f"Screenshot: {shot}  Page controls: {debug}") from None
         ctx.close()
-    if not ok:
-        raise RuntimeError(f"ApplyArc did not confirm the import - check {shot} and the APPLYARC_SEL_* settings")
     return shot
+
+
+def inspect():
+    """Open ApplyArc, list the clickable controls on the main pages, keep the window open."""
+    from playwright.sync_api import sync_playwright
+    out = APPLYARC_DIR / f"inspect_{dt.datetime.now():%Y%m%d_%H%M}.txt"
+    base = re.match(r'https?://[^/]+', APPLYARC_IMPORT_URL).group(0)
+    with sync_playwright() as p:
+        ctx = _open_browser(p)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        for url in dict.fromkeys([APPLYARC_IMPORT_URL] + [base + x for x in FALLBACK_PATHS]):
+            _goto(page, url)
+            dump_clickables(page, out)
+        input(f"Controls written to {out}. Click your way to the Import CSV dialog in the window, "
+              "then press Enter here to record that page too... ")
+        dump_clickables(page, out)
+        ctx.close()
+    print(f"Saved: {out}")
 
 
 # ------------------------------------------------------------
@@ -329,9 +441,12 @@ def main():
     ap.add_argument('--login', action='store_true', help='log in to ApplyArc and save the session')
     ap.add_argument('--dry-run', action='store_true', help='build the CSV only, do not upload')
     ap.add_argument('--full', action='store_true', help='ignore upload state')
+    ap.add_argument('--inspect', action='store_true', help='list ApplyArc page controls to find the Import button')
     a = ap.parse_args()
     if a.login:
         return login()
+    if a.inspect:
+        return inspect()
     run(dry_run=a.dry_run, full=a.full)
 
 

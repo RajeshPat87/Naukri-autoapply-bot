@@ -169,7 +169,7 @@ crontab -e
 |---|---|
 | `ApplyArc login expired` | `python applyarc_sync.py --login` |
 | Google: "This browser or app may not be secure" | install Google Chrome in WSL (`sudo apt install ./google-chrome-stable_current_amd64.deb`) or set `APPLYARC_BROWSER`, then `--login` again |
-| `did not confirm the import` | open `applyarc/upload_*.png`, adjust `APPLYARC_SEL_*` |
+| `upload failed` / Import not found | run `python applyarc_sync.py --inspect`, click to the Import dialog, then set `APPLYARC_STEPS` from `applyarc/inspect_*.txt` |
 | Duplicates in ApplyArc | set `APPLYARC_UPLOAD_STAGE_CHANGES=false` |
 | Sync failed | the bot run is not affected; rerun `python applyarc_sync.py` |
 
