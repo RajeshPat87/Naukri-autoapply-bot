@@ -107,6 +107,71 @@ After running, results are saved to **`naukriapplied.csv`** with two columns:
 - `passed` — URLs of jobs successfully applied to
 - `failed` — URLs where the apply attempt failed
 
+## 📤 ApplyArc Sync (daily tracker upload)
+
+Every run's results (`naukri_results.csv`) can be pushed to [ApplyArc](https://applyarc.io) in its CSV import format:
+
+```
+company,title,stage,applied_at,source,salary,url,company_domain,notes
+Accenture Solutions Pvt Ltd,DevOps Engineer,applied,2026-12-12,Naukri,,https://www.naukri.com/job-listings-...,,"Applied on Naukri; Location: Bengaluru; Exp: 7-12 yrs"
+```
+
+| Bot status | ApplyArc stage | Note added |
+|---|---|---|
+| applied, already, unconfirmed | `applied` | unconfirmed → "verify in Naukri applies" |
+| manual, external, error | `saved` | what you still need to do |
+| not_found | `closed` | listing removed |
+
+Company, title, location and experience are parsed from the Naukri URL. Only jobs **not uploaded before**, or whose stage moved forward (saved → applied), are sent. State lives in `applyarc/uploaded_state.json`.
+
+ApplyArc has no public API, so the upload drives its web **Import CSV** page with Playwright using a saved login.
+
+### One-time setup
+```bash
+pip install -r requirements.txt
+playwright install --with-deps chromium
+python applyarc_sync.py --login      # browser opens, log in to ApplyArc, press Enter
+python applyarc_sync.py --dry-run    # check applyarc/applyarc_import_YYYYMMDD.csv
+```
+In `.env` set `APPLYARC_IMPORT_URL` to the ApplyArc page that has the Import button and `APPLYARC_SYNC=true`.
+Run once with `APPLYARC_HEADLESS=false` to watch it; if it clicks the wrong thing, set the `APPLYARC_SEL_*` selectors.
+
+### Commands
+| Command | What it does |
+|---|---|
+| `python Naukri-Edge.py` | apply, then sync (when `APPLYARC_SYNC=true`) |
+| `python Naukri-Edge.py --no-sync` | apply only |
+| `python applyarc_sync.py` | sync only |
+| `python applyarc_sync.py --full` | resend every job in the lookback window |
+
+### Schedule it daily
+
+**Windows Task Scheduler (recommended – starts WSL itself):**
+```powershell
+$a = New-ScheduledTaskAction -Execute "wsl.exe" -Argument "-d Ubuntu -- /home/<user>/naukri-autoapply-bot/run_daily.sh"
+$t = New-ScheduledTaskTrigger -Daily -At 9:00AM
+$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun
+Register-ScheduledTask -TaskName "Naukri Bot + ApplyArc" -Action $a -Trigger $t -Settings $s
+Start-ScheduledTask -TaskName "Naukri Bot + ApplyArc"     # test now
+```
+If you use Windows Edge (`REMOTE_DRIVER_URL`), add a second action before it that starts `C:\tools\msedgedriver.exe --port=9515`.
+
+**cron inside WSL (only runs while WSL is up):**
+```bash
+sudo service cron start
+crontab -e
+0 9 * * * /home/<user>/naukri-autoapply-bot/run_daily.sh
+```
+`run_daily.sh` runs the bot, then the sync, and logs to `logs/daily_YYYYMMDD.log`.
+
+### Troubleshooting
+| Issue | Fix |
+|---|---|
+| `ApplyArc session expired` | `python applyarc_sync.py --login` |
+| `did not confirm the import` | open `applyarc/upload_*.png`, adjust `APPLYARC_SEL_*` |
+| Duplicates in ApplyArc | set `APPLYARC_UPLOAD_STAGE_CHANGES=false` |
+| Sync failed | the bot run is not affected; rerun `python applyarc_sync.py` |
+
 ## 🔧 2026 Naukri.com Update
 
 The bot has been updated to work with Naukri.com's 2026 redesign. Key changes:
@@ -128,6 +193,8 @@ Naukri-autoapply-bot/
 ├── requirements.txt      # Python dependencies
 ├── README.md             # This file
 ├── Naukri-Edge.py        # Main bot script for Microsoft Edge browser
+├── applyarc_sync.py      # Converts results and uploads them to ApplyArc
+├── run_daily.sh          # Daily runner: bot + ApplyArc sync (cron / Task Scheduler)
 ├── Naukri autoapply jobs.ipynb  # Jupyter Notebook version (legacy)
 └── naukriapplied.csv     # Output: applied/failed job links (auto-generated)
 ```

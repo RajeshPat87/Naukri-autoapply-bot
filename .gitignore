@@ -11,6 +11,13 @@ __pycache__/
 
 # Output CSV files
 naukriapplied.csv
+naukri_results.csv
+unanswered_questions.csv
+screenshots/
+
+# ApplyArc session, state and exports (session.json holds login cookies)
+applyarc/
+logs/
 
 # IDE/editor files
 .vscode/
