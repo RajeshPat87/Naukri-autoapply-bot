@@ -61,7 +61,9 @@ WIZARD_MAX_STEPS = int(os.getenv('APPLYARC_WIZARD_MAX_STEPS', '8'))
 # e.g. APPLYARC_STEPS=text=Applications;button:has-text('More');text=Import CSV
 APPLYARC_STEPS = [x.strip() for x in os.getenv('APPLYARC_STEPS', '').split(';') if x.strip()]
 # Pages tried, in order, when no steps are set and the Import button is not on APPLYARC_IMPORT_URL
-FALLBACK_PATHS = ['/app/applications', '/app/settings', '/app/dashboard']
+FALLBACK_PATHS = ['/app/applications', '/app/import', '/app/applications/import', '/app/new', '/app/settings', '/app/dashboard']
+# Controls that open the OS file picker when there is no plain <input type=file>
+FILE_TRIGGER = os.getenv('APPLYARC_SEL_FILE_TRIGGER', r'choose|browse|select (a )?file|upload|drag|drop|\.csv|csv file')
 APPLYARC_BROWSER = os.getenv('APPLYARC_BROWSER', '').strip()  # optional path to google-chrome / chromium
 STATE_FILE = APPLYARC_DIR / 'uploaded_state.json'
 PROFILE_DIR = APPLYARC_DIR / 'browser-profile'   # login cookies live here (git-ignored)
@@ -325,22 +327,69 @@ def _click_visible(page, selector, timeout=5000):
     return None
 
 
-def _find_import(page):
-    """Open the Import CSV dialog. Returns the element that opened it (or True if no click was needed)."""
+def _wait_file_input(page, timeout=8000):
+    try:
+        page.wait_for_load_state('networkidle', timeout=timeout)
+    except Exception:
+        pass
+    try:
+        page.locator(SELECTORS['file_input']).first.wait_for(state='attached', timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def _attach(page, csv_path):
+    """Attach the CSV: plain file input, or a Choose file / drop-zone control that opens the picker."""
+    if _has_file_input(page):
+        page.locator(SELECTORS['file_input']).last.set_input_files(str(csv_path))
+        return True
+    loc = page.locator("button, [role=button], label, a, div[class*=drop], div[class*=upload]")
+    for i in range(loc.count()):
+        el = loc.nth(i)
+        try:
+            if not el.is_visible():
+                continue
+            text = (el.inner_text() or '').strip()
+            if not re.search(FILE_TRIGGER, text, re.I):
+                continue
+            with page.expect_file_chooser(timeout=5000) as fc:
+                el.click()
+            fc.value.set_files(str(csv_path))
+            logger.info(f"ApplyArc: attached file via '{text[:40]}'")
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def _find_import(page, csv_path, debug):
+    """Reach the Import screen and attach the CSV. Returns the opener element (or True)."""
     if APPLYARC_STEPS:
         opener = True
         for step in APPLYARC_STEPS:
             opener = _click_visible(page, step, timeout=10000)
             if not opener:
+                dump_clickables(page, debug)
                 raise RuntimeError(f"Step not found on {page.url}: {step}")
-        return opener if _has_file_input(page) else None
+        _wait_file_input(page)
+        return opener if _attach(page, csv_path) else None
     base = re.match(r'https?://[^/]+', APPLYARC_IMPORT_URL).group(0)
     urls = [APPLYARC_IMPORT_URL] + [base + p for p in FALLBACK_PATHS if base + p != APPLYARC_IMPORT_URL]
-    for i, url in enumerate(urls):
+    for i, url in enumerate(dict.fromkeys(urls)):
         if i:
-            _goto(page, url)
-        opener = _click_visible(page, SELECTORS['open_import'])
-        if _has_file_input(page):
+            try:
+                _goto(page, url)
+            except RuntimeError:
+                raise
+            except Exception:
+                continue
+        dump_clickables(page, debug)
+        opener = _click_visible(page, SELECTORS['open_import'], timeout=4000)
+        if opener:
+            _wait_file_input(page)
+            dump_clickables(page, debug)
+        if _attach(page, csv_path):
             logger.info(f"ApplyArc: import found on {page.url}")
             return opener or True
     return None
@@ -374,8 +423,12 @@ def _wizard_button(page, opener, clicked):
             continue
         if not text or re.search(WIZARD_SKIP, text, re.I) or not re.search(WIZARD_BUTTONS, text, re.I):
             continue
-        if opener is not True and el.evaluate("(e, o) => e === o", opener):
-            continue
+        if opener is not True:
+            try:
+                if el.evaluate("(e, o) => e === o", opener):
+                    continue
+            except Exception:       # opener was on a previous page (Import was a link)
+                pass
         if clicked.count(text) >= 2:       # same button twice already, no progress
             continue
         found = (el, text)
@@ -415,16 +468,18 @@ def upload(csv_path):
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         try:
             _goto(page, APPLYARC_IMPORT_URL)
-            opener = _find_import(page)
+            opener = _find_import(page, csv_path, debug)
             if not opener:
                 raise RuntimeError("Import CSV control not found")
-            page.locator(SELECTORS['file_input']).last.set_input_files(str(csv_path))
             page.wait_for_timeout(2500)
             _run_wizard(page, opener, stamp)
             page.screenshot(path=str(shot), full_page=True)
         except Exception as e:
             page.screenshot(path=str(shot), full_page=True)
-            dump_clickables(page, debug)
+            try:
+                dump_clickables(page, debug)
+            except Exception:
+                pass
             ctx.close()
             raise RuntimeError(f"ApplyArc upload failed ({str(e).splitlines()[0]}). "
                                f"Screenshot: {shot}  Page controls: {debug}") from None
