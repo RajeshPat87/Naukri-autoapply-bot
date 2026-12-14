@@ -16,7 +16,11 @@ Browser modes:
 Usage:
     1. Fill in .env and application_answers.csv
     2. (Windows Edge) on Windows: C:\\tools\\msedgedriver.exe --port=9515
-    3. python Naukri-Edge.py
+    3. python Naukri-Edge.py              (add --no-sync to skip the ApplyArc upload)
+
+ApplyArc sync:
+    With APPLYARC_SYNC=true in .env, results are pushed to ApplyArc after each run
+    (see applyarc_sync.py). Run `python applyarc_sync.py --login` once first.
 """
 
 import os
@@ -78,6 +82,9 @@ HEADLESS = os.getenv('HEADLESS', 'false').strip().lower() in ('1', 'true', 'yes'
 ANSWERS_FILE = os.getenv('ANSWERS_FILE', 'application_answers.csv')
 RESULTS_FILE = os.getenv('RESULTS_FILE', 'naukri_results.csv')
 UNANSWERED_FILE = os.getenv('UNANSWERED_FILE', 'unanswered_questions.csv')
+
+# --- ApplyArc tracker sync (see applyarc_sync.py) ---
+APPLYARC_SYNC = os.getenv('APPLYARC_SYNC', 'false').strip().lower() in ('1', 'true', 'yes')
 
 # --- Apply result detection ---
 SUCCESS_TEXTS = [
@@ -832,6 +839,17 @@ def apply_to_jobs(driver, job_links):
     return applied, not_applied, results
 
 
+def sync_to_applyarc():
+    """Push this run's results to ApplyArc. Never fails the bot run."""
+    if not APPLYARC_SYNC or '--no-sync' in sys.argv:
+        return
+    try:
+        import applyarc_sync
+        applyarc_sync.run()
+    except Exception as e:
+        logger.warning(f"ApplyArc sync failed (bot results are safe in {RESULTS_FILE}): {e}")
+
+
 def main():
     """Main entry point for the bot."""
     global ANSWERS
@@ -901,3 +919,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    sync_to_applyarc()

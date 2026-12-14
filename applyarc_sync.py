@@ -1,0 +1,312 @@
+"""
+ApplyArc sync - pushes Naukri bot results into the ApplyArc job tracker.
+=========================================================================
+Reads RESULTS_FILE (timestamp,status,job_url) written by Naukri-Edge.py,
+collapses it to one row per job, converts it to ApplyArc's CSV import format:
+
+    company,title,stage,applied_at,source,salary,url,company_domain,notes
+
+and uploads only new jobs (or jobs whose stage moved forward) through the
+ApplyArc web import page with Playwright. ApplyArc has no public API.
+
+Usage:
+    python applyarc_sync.py --login     # one time: log in to ApplyArc, session is saved
+    python applyarc_sync.py --dry-run   # build today's CSV only
+    python applyarc_sync.py             # build CSV + upload
+    python applyarc_sync.py --full      # ignore state, include every job in the window
+
+Naukri-Edge.py calls run() automatically at the end of each run when
+APPLYARC_SYNC=true in .env.
+"""
+import argparse
+import collections
+import csv
+import datetime as dt
+import json
+import logging
+import os
+import re
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv()
+logger = logging.getLogger("applyarc_sync")
+
+# ------------------------------------------------------------
+# Configuration (.env)
+# ------------------------------------------------------------
+RESULTS_FILE = os.getenv('RESULTS_FILE', 'naukri_results.csv')
+APPLYARC_DIR = Path(os.getenv('APPLYARC_DIR', 'applyarc'))
+APPLYARC_IMPORT_URL = os.getenv('APPLYARC_IMPORT_URL', 'https://applyarc.io/dashboard')
+APPLYARC_LOOKBACK_DAYS = int(os.getenv('APPLYARC_LOOKBACK_DAYS', '15'))
+APPLYARC_UPLOAD_STAGE_CHANGES = os.getenv('APPLYARC_UPLOAD_STAGE_CHANGES', 'true').lower() in ('1', 'true', 'yes')
+APPLYARC_HEADLESS = os.getenv('APPLYARC_HEADLESS', 'true').lower() in ('1', 'true', 'yes')
+SELECTORS = {
+    "open_import": os.getenv('APPLYARC_SEL_OPEN_IMPORT', 'text=/import/i'),
+    "file_input": os.getenv('APPLYARC_SEL_FILE_INPUT', 'input[type=file]'),
+    "confirm": os.getenv('APPLYARC_SEL_CONFIRM',
+                         "button:has-text('Import'), button:has-text('Upload'), button:has-text('Confirm')"),
+    "success": os.getenv('APPLYARC_SEL_SUCCESS', 'text=/imported|success|added/i'),
+}
+STATE_FILE = APPLYARC_DIR / 'uploaded_state.json'
+SESSION_FILE = APPLYARC_DIR / 'session.json'
+
+STATUS_PRIORITY = {"applied": 0, "already": 1, "unconfirmed": 2, "manual": 3,
+                   "external": 4, "error": 5, "not_found": 6}
+STAGE = {"applied": "applied", "already": "applied", "unconfirmed": "applied",
+         "manual": "saved", "external": "saved", "error": "saved", "not_found": "closed"}
+STAGE_RANK = {"saved": 0, "applied": 1, "closed": 2}
+NOTE = {
+    "applied": "Applied on Naukri",
+    "already": "Already applied earlier on Naukri",
+    "unconfirmed": "Apply attempted on Naukri, confirmation not received - verify in Naukri applies",
+    "manual": "Needs manual apply on Naukri (questionnaire/extra fields)",
+    "external": "Redirects to company careers site - apply there",
+    "error": "Apply attempt errored - retry",
+    "not_found": "Listing no longer available on Naukri",
+}
+HEADER = ["company", "title", "stage", "applied_at", "source", "salary",
+          "url", "company_domain", "notes"]
+
+# ------------------------------------------------- Naukri URL -> company/title
+CITIES = set("""hyderabad secunderabad bengaluru bangalore chennai pune mumbai navi thane kolkata
+noida gurugram gurgaon delhi new ncr ahmedabad kochi cochin coimbatore trivandrum thiruvananthapuram
+mysuru mysore jaipur indore chandigarh mohali bhubaneswar nagpur vadodara visakhapatnam vizag
+vijayawada lucknow surat goa mangaluru mangalore remote hybrid all areas india kerala madurai nashik
+ghaziabad faridabad greater panchkula dehradun bhopal ranchi patna guwahati raipur tirupati warangal
+hubli dharwad belgaum belagavi salem tiruchirappalli trichy pondicherry puducherry gandhinagar rajkot
+ludhiana amritsar kanpur agra jamshedpur durgapur siliguri kozhikode calicut thrissur kollam vellore
+hosur manesar sonipat bhiwadi""".split())
+STRICT = set("""engineer engineers engineering architect architects architecture lead leads manager
+managers management devops devsecops sre mlops finops aiops gitops specialist consultant developer
+developers administrator admin analyst head director senior sr principal staff platform aws azure gcp
+kubernetes k8s eks aks gke gitlab github jenkins ci cd cicd openshift harness terraform ansible docker
+java python golang sap basis hana practice policy pipeline pipelines i ii iii iv vi l1 l2 l3 l4 full
+stack fde security reliability site infra infrastructure automation release build observability
+monitoring linux sysops iac hiring urgent urgently immediate joiner joiners only for with and or years
+yrs exp experience to plus expert professional ops dev sde sdet qa test testing backend frontend kafka
+splunk datadog vp avp associate junior jr cloud is mss people tech""".split())
+GENERIC = set("""pvt ltd limited private solutions solution services service technologies technology
+india inc llp global systems system consulting consultants software it labs group corporation corp
+company co international infotech infosystems digital""".split())
+FIX = {"aws": "AWS", "gcp": "GCP", "sre": "SRE", "sr": "Sr", "ii": "II", "iii": "III", "iv": "IV",
+       "vi": "VI", "ci": "CI", "cd": "CD", "iac": "IaC", "sap": "SAP", "sql": "SQL", "dba": "DBA",
+       "k8s": "K8s", "devops": "DevOps", "devsecops": "DevSecOps", "mlops": "MLOps",
+       "finops": "FinOps", "vp": "VP", "it": "IT", "pvt": "Pvt", "ltd": "Ltd", "llp": "LLP",
+       "tcs": "TCS", "ibm": "IBM", "hcl": "HCL", "ltimindtree": "LTIMindtree", "ey": "EY",
+       "pwc": "PwC", "kpmg": "KPMG", "dxc": "DXC", "ntt": "NTT", "cgi": "CGI", "ust": "UST",
+       "ncr": "NCR"}
+
+
+def cap(s):
+    return " ".join(FIX.get(w, w.capitalize()) for w in s.split())
+
+
+def split_slug(url):
+    slug = url.split("/job-listings-", 1)[-1].split("?")[0]
+    m = re.match(r"(.*)-(\d+)-to-(\d+)-years-(\d+)$", slug)
+    if m:
+        body, exp = m.group(1), f"{m.group(2)}-{m.group(3)} yrs"
+    else:
+        body, exp = re.sub(r"-\d{9,}$", "", slug), ""
+    t = body.split("-")
+    locs = []
+    while t and t[-1] in CITIES:
+        locs.insert(0, t.pop())
+    return t, locs, exp
+
+
+class UrlParser:
+    def __init__(self, urls):
+        self.suf = collections.Counter()
+        for u in urls:
+            t, _, _ = split_slug(u)
+            for k in range(1, min(7, len(t)) + 1):
+                self.suf[tuple(t[-k:])] += 1
+
+    def parse(self, url):
+        t, locs, exp = split_slug(url)
+        if not t:
+            return "Unknown", "Unknown", "", exp
+        k = 0
+        while k < len(t) - 1 and t[-(k + 1)] not in STRICT and not re.fullmatch(r"\d+\+?", t[-(k + 1)]):
+            k += 1
+        if k == 0:
+            k = min(2, len(t) - 1) or 1
+        while k > 1:  # trim stray title words off the front of the company name
+            cur, shorter = self.suf[tuple(t[-k:])], tuple(t[-(k - 1):])
+            if self.suf[shorter] > cur and cur < 2 and not all(w in GENERIC for w in shorter):
+                k -= 1
+            else:
+                break
+        title, comp = " ".join(t[:len(t) - k]), " ".join(t[len(t) - k:])
+        loc = " ".join(locs)
+        for a, b in (("navi mumbai", "navi_mumbai"), ("new delhi", "new_delhi"),
+                     ("delhi ncr", "delhi_ncr"), ("greater noida", "greater_noida"), ("all areas", "")):
+            loc = loc.replace(a, b)
+        loc = ", ".join(cap(x.replace("_", " ")) for x in loc.split())
+        return cap(title) or "DevOps", cap(comp) or "Unknown", loc, exp
+
+
+# ------------------------------------------------------------
+# Build rows
+# ------------------------------------------------------------
+def read_results(path=None):
+    path = Path(path or RESULTS_FILE)
+    if not path.exists():
+        return []
+    with open(path, newline='', encoding='utf-8-sig') as f:
+        return [r for r in csv.DictReader(f) if (r.get('job_url') or '').strip()]
+
+
+def build_rows(log, lookback_days=None, today=None):
+    """One ApplyArc row per job URL, keyed by URL."""
+    lookback_days = APPLYARC_LOOKBACK_DAYS if lookback_days is None else lookback_days
+    today = today or dt.date.today()
+    by = collections.defaultdict(list)
+    for r in log:
+        by[r['job_url'].strip()].append(r)
+    parser = UrlParser(by.keys())
+    cutoff = (today - dt.timedelta(days=lookback_days)).isoformat() if lookback_days else ''
+    out = {}
+    for url, rs in by.items():
+        if cutoff and max(r['timestamp'] for r in rs)[:10] < cutoff:
+            continue
+        best = min(rs, key=lambda r: (STATUS_PRIORITY.get(r['status'], 9), r['timestamp']))
+        st = best['status']
+        stage = STAGE.get(st, 'saved')
+        first = min(r['timestamp'] for r in rs)
+        title, comp, loc, exp = parser.parse(url)
+        notes = [NOTE.get(st, st)]
+        if loc:
+            notes.append('Location: ' + loc)
+        if exp:
+            notes.append('Exp: ' + exp)
+        out[url] = dict(company=comp, title=title, stage=stage,
+                        applied_at=(best['timestamp'] if stage == 'applied' else first)[:10],
+                        source='Naukri', salary='', url=url, company_domain='',
+                        notes='; '.join(notes))
+    return out
+
+
+def load_state():
+    return json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+
+
+def save_state(state):
+    APPLYARC_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, indent=0))
+
+
+def delta(rows, state, full=False, stage_changes=None):
+    """Rows not uploaded before, plus rows whose stage moved forward."""
+    stage_changes = APPLYARC_UPLOAD_STAGE_CHANGES if stage_changes is None else stage_changes
+    new = []
+    for url, r in rows.items():
+        prev = state.get(url)
+        if full or prev is None:
+            new.append(r)
+        elif stage_changes and STAGE_RANK[r['stage']] > STAGE_RANK.get(prev, -1):
+            new.append(dict(r, notes=f"Stage update ({prev} -> {r['stage']}); " + r['notes']))
+    new.sort(key=lambda r: (r['applied_at'], r['company']), reverse=True)
+    return new
+
+
+def write_csv(rows, path=None):
+    APPLYARC_DIR.mkdir(parents=True, exist_ok=True)
+    path = Path(path or APPLYARC_DIR / f"applyarc_import_{dt.date.today():%Y%m%d}.csv")
+    with open(path, 'w', newline='', encoding='utf-8') as f:
+        w = csv.DictWriter(f, fieldnames=HEADER)
+        w.writeheader()
+        w.writerows(rows)
+    return path
+
+
+# ------------------------------------------------------------
+# Upload (Playwright, saved ApplyArc session)
+# ------------------------------------------------------------
+def login():
+    from playwright.sync_api import sync_playwright
+    APPLYARC_DIR.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=False)
+        ctx = browser.new_context()
+        ctx.new_page().goto(APPLYARC_IMPORT_URL)
+        input("Log in to ApplyArc in the opened browser, then press Enter here... ")
+        ctx.storage_state(path=str(SESSION_FILE))
+        browser.close()
+    os.chmod(SESSION_FILE, 0o600)
+    logger.info(f"ApplyArc session saved to {SESSION_FILE}")
+
+
+def upload(csv_path):
+    from playwright.sync_api import sync_playwright
+    if not SESSION_FILE.exists():
+        raise RuntimeError("No ApplyArc session. Run: python applyarc_sync.py --login")
+    shot = APPLYARC_DIR / f"upload_{dt.datetime.now():%Y%m%d_%H%M}.png"
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=APPLYARC_HEADLESS)
+        ctx = browser.new_context(storage_state=str(SESSION_FILE))
+        page = ctx.new_page()
+        page.goto(APPLYARC_IMPORT_URL, wait_until='networkidle')
+        if re.search(r'login|signin|sign-in', page.url, re.I):
+            browser.close()
+            raise RuntimeError("ApplyArc session expired. Run: python applyarc_sync.py --login")
+        if page.locator(SELECTORS['file_input']).count() == 0:
+            page.locator(SELECTORS['open_import']).first.click()
+        page.locator(SELECTORS['file_input']).first.set_input_files(str(csv_path))
+        confirm = page.locator(SELECTORS['confirm'])
+        if confirm.count():
+            confirm.first.click()
+        try:
+            page.locator(SELECTORS['success']).first.wait_for(timeout=30000)
+            ok = True
+        except Exception:
+            ok = False
+        page.screenshot(path=str(shot), full_page=True)
+        ctx.storage_state(path=str(SESSION_FILE))  # refresh cookies
+        browser.close()
+    if not ok:
+        raise RuntimeError(f"ApplyArc did not confirm the import - check {shot} and the APPLYARC_SEL_* settings")
+    return shot
+
+
+# ------------------------------------------------------------
+# Entry points
+# ------------------------------------------------------------
+def run(dry_run=False, full=False):
+    """Build today's delta CSV and upload it. Returns the number of rows sent."""
+    rows = build_rows(read_results())
+    state = load_state()
+    new = delta(rows, state, full=full)
+    if not new:
+        logger.info(f"ApplyArc: nothing new to upload ({len(rows)} jobs in the last {APPLYARC_LOOKBACK_DAYS} days).")
+        return 0
+    path = write_csv(new)
+    counts = dict(collections.Counter(r['stage'] for r in new))
+    logger.info(f"ApplyArc: wrote {path} with {len(new)} jobs {counts}")
+    if dry_run:
+        return len(new)
+    shot = upload(path)
+    for r in new:
+        state[r['url']] = r['stage']
+    save_state(state)
+    logger.info(f"ApplyArc: uploaded {len(new)} jobs. Screenshot: {shot}")
+    return len(new)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
+    ap = argparse.ArgumentParser(description="Sync Naukri bot results to ApplyArc")
+    ap.add_argument('--login', action='store_true', help='log in to ApplyArc and save the session')
+    ap.add_argument('--dry-run', action='store_true', help='build the CSV only, do not upload')
+    ap.add_argument('--full', action='store_true', help='ignore upload state')
+    a = ap.parse_args()
+    if a.login:
+        return login()
+    run(dry_run=a.dry_run, full=a.full)
+
+
+if __name__ == '__main__':
+    main()
