@@ -164,6 +164,14 @@ crontab -e
 ```
 `run_daily.sh` runs the bot, then the sync, and logs to `logs/daily_YYYYMMDD.log`.
 
+### Stats
+```bash
+echo 'source ~/Naukri-autoapply-bot/nstats.sh' >> ~/.bashrc && source ~/.bashrc
+nstats              # today
+nstats 2026-12-13   # any day
+```
+Shows today / last-7-days counts per status, applied jobs by minimum experience, ApplyArc upload totals, key lines of the last run log and the Windows scheduled task result.
+
 ### Troubleshooting
 | Issue | Fix |
 |---|---|
